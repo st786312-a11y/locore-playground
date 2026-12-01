@@ -1,0 +1,3 @@
+[submodule "LongContextReranker"]
+	path = LongContextReranker
+	url = https://github.com/MrZilinXiao/LongContextReranker.git

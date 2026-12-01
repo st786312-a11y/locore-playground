@@ -1,0 +1,11 @@
+fastapi>=0.115,<1
+uvicorn[standard]>=0.30,<1
+PyYAML>=6.0
+numpy>=1.26,<2
+h5py>=3.10,<4
+safetensors>=0.4,<1
+transformers>=4.38,<4.46
+torch==2.1.2+cpu
+torchvision==0.16.2+cpu
+python-multipart>=0.0.9,<1
+opencv-python-headless>=4.8,<5

@@ -1,0 +1,7 @@
+torch-cache/
+feature-cache/
+results/
+__pycache__/
+*.py[cod]
+.env
+*.zip

@@ -1,0 +1,72 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    environment:
+      LOCORE_CONFIG: /app/config.yaml
+      PYTHONPATH: /opt/LongContextReranker
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - ${LOCORE_OFFICIAL_REPO_ROOT:-../LongContextReranker}:/opt/LongContextReranker:ro
+      - type: bind
+        source: ${LOCORE_OFFICIAL_REPO_ROOT:-../LongContextReranker}/checkpoints
+        target: /models
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${LOCORE_OFFICIAL_REPO_ROOT:-../LongContextReranker}/data
+        target: /data
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${LOCORE_OFFICIAL_REPO_ROOT:-../LongContextReranker}/longformer-base-5120
+        target: /longformer
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${LOCORE_OFFICIAL_REPO_ROOT:-../LongContextReranker}/data/datasets
+        target: /images
+        read_only: true
+        bind:
+          create_host_path: false
+      - ./results:/app/results
+      - ./torch-cache:/root/.cache/torch
+      - ./feature-cache:/feature-cache
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    environment:
+      LOCORE_API_URL: http://backend:8000
+      LOCORE_FEATURE_ROOT: /data/ames_reproduce_files/ames/my_data
+      LOCORE_IMAGE_ROOT: /images
+    volumes:
+      - type: bind
+        source: ../LongContextReranker/data/datasets
+        target: /images
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${LOCORE_OFFICIAL_REPO_ROOT:-../LongContextReranker}/data/ames_reproduce_files/ames/my_data
+        target: /data/ames_reproduce_files/ames/my_data
+        read_only: true
+        bind:
+          create_host_path: false
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "7860:7860"
