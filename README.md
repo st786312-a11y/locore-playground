@@ -91,4 +91,12 @@ Revisited Oxford/Paris 的人臉模糊原圖已掛載，介面可顯示 Query �
 
 ### GitHub 資產注意事項
 
-本機完整資料約 16 GB。GitHub 一般 Git 單檔上限為 100 MB；Git LFS Free/Pro 單檔上限為 2 GB，且 LFS 儲存和下載流量會使用帳戶額度，超額可能產生費用。此程式碼倉庫不提交本機權重、資料集、推論快取或 DINOv2 Hub 快取。若要分享完整可執行套件，請確認權重和圖片資料的再散布權限，並另選 LFS 或外部檔案儲存方案。
+大型模型和資料不直接寫入 Git 歷史，而是以低於 GitHub Release 單檔限制的 tar 附件發布；這樣可保留可瀏覽的程式碼倉庫，也避免 Git LFS 額度。資產包包含 LOCORE/AMES 權重、Longformer 權重和設定、預先計算特徵、資料索引、Revisited Oxford/Paris 圖片，以及 DINOv2 Hub 程式與權重快取。GitHub Release 單檔必須低於 2 GiB，整個 Release 沒有總容量限制。[GitHub Release limits](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases)
+
+在私人倉庫的 Releases 下載全部 `locore-assets-*.tar` 和 `SHA256SUMS.txt`，放進 `release-assets/`，再從專案根目錄執行：
+
+```powershell
+.\scripts\restore_assets.ps1
+```
+
+腳本會先驗證 SHA-256，再把檔案解壓至 `LongContextReranker/` 和 `torch-cache/`。不包含可重新產生的 `feature-cache/`、`results/` 或重複的來源下載壓縮檔。

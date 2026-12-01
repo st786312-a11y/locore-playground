@@ -1,6 +1,7 @@
 torch-cache/
 feature-cache/
 results/
+release-assets/
 __pycache__/
 *.py[cod]
 .env
