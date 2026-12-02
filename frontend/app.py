@@ -47,8 +47,10 @@ def get_images(dataset: str, query_index: int, gallery_ids: list[int]):
 
 def run_model(image, dataset, query_index, topk, alpha, temperature, descriptors, window_mode, window_topk, stride):
     payload = {"dataset": dataset, "query_index": int(query_index or 0), "topk": int(topk), "alpha": alpha,
-               "temperature": temperature, "num_descriptors": int(descriptors),
-               "sliding_reranking_type": window_mode or None, "sliding_topk": int(window_topk), "sliding_stride": int(stride)}
+               "temperature": temperature, "num_descriptors": int(descriptors)}
+    if window_mode and window_mode != "不使用":
+        payload.update({"sliding_reranking_type": window_mode,
+                        "sliding_topk": int(window_topk), "sliding_stride": int(stride)})
     try:
         if image:
             image_path = Path(image)
@@ -151,7 +153,9 @@ def page_content(page: str, result: dict | None, dataset: str):
         return "## 尚無執行結果\n\n請先到「影像輸入」頁選擇查詢並執行 LOCORE。"
     if page == "初始檢索":
         rows = result.get("initial_results", [])
-        return "## LOCORE 前：全域初始排序\n\n" + ("| 名次 | Gallery ID | 全域相似度 |\n|---:|---:|---:|\n" + "\n".join(f"| {x['rank']} | {x['gallery_id']} | {x['score']:.6f} |" for x in rows[:30]) if rows else "未提供初始排序資料。")
+        note = ("未啟用 Sliding Window 時，LOCORE 只重排這批 Top-K 候選；兩頁圖片集合相同是正常的，請比較名次與順序。\n\n"
+                if not result.get("window_trace") else "Sliding Window 可從較大的候選池重新選出前 K 名；請比較圖片與名次。\n\n")
+        return "## LOCORE 前：全域初始排序\n\n" + note + ("| 名次 | Gallery ID | 全域相似度 |\n|---:|---:|---:|\n" + "\n".join(f"| {x['rank']} | {x['gallery_id']} | {x['score']:.6f} |" for x in rows[:30]) if rows else "未提供初始排序資料。")
     if page == "特徵分析":
         f = result.get("feature_summary", {})
         levels = f.get("heatmap_levels", [])
@@ -177,7 +181,17 @@ def page_content(page: str, result: dict | None, dataset: str):
         c = result.get("run_config", {})
         if not windows:
             return "## 滑動視窗處理\n\n本次執行未啟用 sliding-window reranking。可至影像輸入的進階設定選擇窗口順序後重新執行。"
-        return f"## 滑動視窗處理\n\n**順序：** {c.get('sliding_reranking_type')}　 **視窗數：** {len(windows)}\n\n| 步驟 | 起點 | 終點 | 視窗內位置變更數 |\n|---:|---:|---:|---:|\n" + "\n".join(f"| {i} | {w['start']} | {w['end']} | {w['changed_positions']} |" for i, w in enumerate(windows, 1))
+        initial_ids = [row["gallery_id"] for row in result.get("initial_results", [])]
+        final_ids = [row["gallery_id"] for row in result.get("results", [])]
+        top_changes = sum(before != after for before, after in zip(initial_ids, final_ids))
+        changed_steps = [str(i) for i, window in enumerate(windows, 1) if window["changed_positions"]]
+        top_note = (f"最終前 {len(final_ids)} 名與初始排序相同；窗口內的變動沒有影響最終顯示的前 {len(final_ids)} 名。"
+                    if top_changes == 0 else f"最終前 {len(final_ids)} 名有 **{top_changes}** 個位置與初始排序不同。")
+        return (f"## 滑動視窗處理\n\n**順序：** {c.get('sliding_reranking_type')}　 **視窗數：** {len(windows)}\n\n"
+                f"{top_note}\n\n**有位置變動的步驟：** {', '.join(changed_steps) if changed_steps else '無'}。"
+                "按上方按鈕可逐步對照候選圖片；名次是當下候選池中的位置。\n\n"
+                "| 步驟 | 候選位置起點 | 候選位置終點 | 視窗內位置變更數 |\n|---:|---:|---:|---:|\n"
+                + "\n".join(f"| {i} | {w['start'] + 1} | {w['end']} | {w['changed_positions']} |" for i, w in enumerate(windows, 1)))
     if page == "最終排序":
         rows = result.get("rank_comparison", [])
         score_note = "**分數定義：** 每張候選圖最後一次參與視窗時的 global-local 融合分數；候選圖可能來自不同視窗，因此分數不可跨視窗作全域比較。\n\n" if result.get("score_type", "").startswith("sliding-window") else "**分數定義：** global-local 融合分數，可在本次候選集合內比較。\n\n"
@@ -186,6 +200,62 @@ def page_content(page: str, result: dict | None, dataset: str):
         m = result.get("metrics") or {}
         return f"## 單一查詢評估\n\n- Precision@K：**{m.get('precision_at_k', 0):.4f}**\n- Recall@K：**{m.get('recall_at_k', 0):.4f}**\n- AP@K：**{m.get('average_precision_at_k', 0):.4f}**\n- K 內相關影像：**{m.get('relevant_in_k', 0)} / {m.get('positive_count', 0)}**\n- 推論耗時：**{result.get('elapsed_seconds', 0):.3f} 秒**\n\n> {m.get('label', '單一查詢指標')}。完整資料集 mAP 請使用下方 Benchmark 評測。"
     return ""
+
+
+def window_step_content(result: dict | None, dataset: str, step: int):
+    windows = (result or {}).get("window_trace", [])
+    if not windows:
+        return "尚無滑動視窗結果。", [], [], []
+    index = min(max(int(step or 1) - 1, 0), len(windows) - 1)
+    window = windows[index]
+    before = window.get("before_gallery_ids", [])
+    after = window.get("after_gallery_ids", [])
+    if not before or not after:
+        return "此結果尚未記錄逐張圖片的名次，請重新執行推論。", [], [], []
+    start = window["start"]
+    before_ranks = {gid: start + rank for rank, gid in enumerate(before, 1)}
+    after_ranks = {gid: start + rank for rank, gid in enumerate(after, 1)}
+    _, paths = get_images(dataset, int(result.get("query_index", 0)), list(dict.fromkeys(before + after)))
+    image_paths = dict(paths)
+
+    def movement(gid):
+        change = before_ranks[gid] - after_ranks[gid]
+        return f"↑{change}" if change > 0 else f"↓{-change}" if change < 0 else "—"
+
+    def gallery(ids):
+        return [(image_paths[gid], f"#{before_ranks[gid]} → #{after_ranks[gid]} {movement(gid)} · Gallery {gid}")
+                for gid in ids if image_paths.get(gid)]
+
+    rows = [[gid, before_ranks[gid], after_ranks[gid], movement(gid)] for gid in after]
+    summary = (f"### 窗口 {index + 1} / {len(windows)}\n\n"
+               f"當下候選池位置 **#{start + 1}–#{window['end']}**，"
+               f"其中 **{window['changed_positions']}** 個位置更換了圖片。"
+               "↑ 表示上升，↓ 表示下降；同張圖片在下個窗口可能再次移動。")
+    return summary, gallery(before), gallery(after), rows
+
+
+def ranking_view(page: str, result: dict | None, dataset: str):
+    if not result or page not in {"初始檢索", "最終排序"}:
+        return "", None, [], []
+    initial = page == "初始檢索"
+    rows = result.get("initial_results" if initial else "results", [])
+    ids = [int(row["gallery_id"]) for row in rows]
+    query_path, paths = get_images(dataset, int(result.get("query_index", 0)), ids)
+    image_paths = dict(paths)
+    gallery = []
+    for row in rows:
+        gid = int(row["gallery_id"])
+        path = image_paths.get(gid)
+        if path:
+            caption = f"#{row['rank']} · Gallery {gid}"
+            if row.get("score") is not None:
+                caption += f" · {row['score']:.4f}"
+            gallery.append((path, caption))
+    table = [[row["rank"], row["gallery_id"],
+              "" if row.get("score") is None else f"{row['score']:.6f}"] for row in rows]
+    heading = ("### 初始檢索圖片 · 全域相似度排序" if initial
+               else "### 最終排序圖片 · LOCORE 重排後")
+    return heading, result.get("_query_path") or query_path, gallery, table
 
 
 def export_csv(result: dict | None):
@@ -249,10 +319,11 @@ with gr.Blocks(title="LOCORE · Visualization Playground", theme=gr.themes.Soft(
                         window_mode = gr.Dropdown(["不使用","end-to-start","start-to-end","start-to-end-to-start","end-to-start-to-end"],value="end-to-start",label="Sliding Window 順序")
                     with gr.Row():
                         window_topk = gr.Slider(100,1000,value=400,step=50,label="Sliding Window Top-K")
-                        stride = gr.Slider(25,100,value=50,step=25,label="Stride")
+                        stride = gr.Slider(5,100,value=50,step=5,label="Stride")
                 run = gr.Button("執行 LOCORE 推論　→", variant="primary")
                 run_note = gr.Markdown("上傳圖片會作為本次 Query；不上傳則使用 Dataset Query Index 對應的官方預先計算特徵。")
             with gr.Group(elem_classes="shell", visible=False) as output_page:
+                ranking_heading = gr.Markdown()
                 query_preview = gr.Image(label="本次實際使用的 Query 圖片", height=190, interactive=False)
                 result_gallery = gr.Gallery(label="候選影像", columns=5, height=390, object_fit="contain", allow_preview=True)
                 results_table = gr.Dataframe(headers=["名次","Gallery ID","分數"], datatype=["number","number","str"], interactive=False)
@@ -265,6 +336,17 @@ with gr.Blocks(title="LOCORE · Visualization Playground", theme=gr.themes.Soft(
                 evaluation_progress = gr.Markdown("尚未開始完整評測。")
                 evaluation_results = gr.Markdown()
                 evaluation_timer = gr.Timer(4, active=False)
+            with gr.Group(elem_classes="shell", visible=False) as window_button_group:
+                show_window_images = gr.Button("顯示圖片排名變化", variant="primary")
+                gr.Markdown("需要時再載入逐窗口縮圖；不會重新執行模型。")
+            with gr.Group(elem_classes="shell", visible=False) as window_panel:
+                window_step = gr.Slider(1, 1, value=1, step=1, label="窗口步驟", interactive=False)
+                window_summary = gr.Markdown("尚無滑動視窗結果。")
+                with gr.Row():
+                    window_before = gr.Gallery(label="處理前順序", columns=5, height=350, object_fit="contain", allow_preview=True)
+                    window_after = gr.Gallery(label="處理後順序", columns=5, height=350, object_fit="contain", allow_preview=True)
+                window_table = gr.Dataframe(headers=["Gallery ID", "處理前名次", "處理後名次", "變動"],
+                                            datatype=["number", "number", "number", "str"], interactive=False)
             details = gr.Markdown(page_content("儀表板", None, "roxford5k"))
             gr.Markdown("**模型流程**　影像輸入 → 全域初始檢索 → 特徵/序列分析 → 滑動視窗 → 最終排序 → 評估")
 
@@ -272,33 +354,52 @@ with gr.Blocks(title="LOCORE · Visualization Playground", theme=gr.themes.Soft(
         intros = {"儀表板":"系統、模型與最近一次執行概況。","影像輸入":"選擇查詢、資料集與 LOCORE 推論參數。","初始檢索":"查看 LOCORE 重排前的全域檢索候選。","特徵分析":"查看模型實際使用的全域與局部特徵規格。","序列分析":"檢視傳入 Longformer 的序列組成。","滑動視窗":"檢視本次 sliding-window 的窗口位置及排序變更。","最終排序":"比較初始名次與 LOCORE 最終名次。","評估":"查看所選 Query 的標註指標與推論耗時。"}
         summary = page_content(page,result,ds)
         if page == "儀表板":
-            return f"# {page}", intros[page], summary, gr.update(visible=False), gr.update(visible=False), gr.update(visible=False)
+            return (f"# {page}", intros[page], summary, gr.update(visible=False),
+                    gr.update(visible=False), gr.update(visible=False), gr.update(visible=False), gr.update(visible=False))
         if page == "影像輸入":
-            return f"# {page}", intros[page], summary, gr.update(visible=True), gr.update(visible=False), gr.update(visible=False)
-        return f"# {page}", intros[page], summary, gr.update(visible=False), gr.update(visible=True), gr.update(visible=page == "評估")
+            return (f"# {page}", intros[page], summary, gr.update(visible=True),
+                    gr.update(visible=False), gr.update(visible=False), gr.update(visible=False), gr.update(visible=False))
+        return (f"# {page}", intros[page], summary, gr.update(visible=False),
+                gr.update(visible=page in {"初始檢索", "最終排序"}), gr.update(visible=page == "評估"),
+                gr.update(visible=page == "滑動視窗" and bool((result or {}).get("window_trace"))),
+                gr.update(visible=False))
+
+    def open_window_page(page, result, ds):
+        windows = (result or {}).get("window_trace", []) if page == "滑動視窗" else []
+        if not windows:
+            return gr.update(visible=False), gr.update(maximum=1, value=1, interactive=False), "尚無滑動視窗結果。", [], [], []
+        first_change = next((index for index, window in enumerate(windows, 1)
+                             if window.get("changed_positions", 0) > 0), 1)
+        return (gr.update(visible=True), gr.update(maximum=len(windows), value=first_change, interactive=True),
+                *window_step_content(result, ds, first_change))
 
     for button, page in zip(navs, PAGES):
-        button.click(lambda p=page: p, outputs=selected_page).then(render_page,[selected_page,result_state,dataset],[title,desc,details,input_page,output_page,evaluation_panel])
+        button.click(lambda p=page: p, outputs=selected_page).then(
+            render_page, [selected_page,result_state,dataset],
+            [title,desc,details,input_page,output_page,evaluation_panel,window_button_group,window_panel]).then(
+            ranking_view, [selected_page,result_state,dataset],
+            [ranking_heading,query_preview,result_gallery,results_table])
     def dataset_changed(ds):
-        return None, "儀表板", "# 儀表板", "系統、模型與最近一次執行概況。", page_content("儀表板", None, ds), gr.update(visible=False), gr.update(visible=False), gr.update(visible=False), None, [], [], "資料集已切換，請重新執行以取得對應結果。"
-    dataset.change(dataset_changed, dataset, [result_state, selected_page, title, desc, details, input_page, output_page, evaluation_panel, query_preview, result_gallery, results_table, run_note])
+        return (None, "儀表板", "# 儀表板", "系統、模型與最近一次執行概況。",
+                page_content("儀表板", None, ds), gr.update(visible=False), gr.update(visible=False),
+                gr.update(visible=False), gr.update(visible=False), gr.update(visible=False), "", None, [], [],
+                "資料集已切換，請重新執行以取得對應結果。")
+    dataset.change(dataset_changed, dataset,
+                   [result_state, selected_page, title, desc, details, input_page, output_page,
+                    evaluation_panel, window_button_group, window_panel, ranking_heading, query_preview, result_gallery,
+                    results_table, run_note])
     def execute(*args):
         result, note = run_model(*args)
         if not result:
-            return None, note, None, [], [], "影像輸入", *render_page("影像輸入",None,args[1])
-        ids = [int(x["gallery_id"]) for x in result.get("results",[])]
-        dataset_query_path, paths = get_images(args[1],int(args[2] or 0),ids)
-        qpath = result.get("_query_path") or dataset_query_path
-        gallery=[]
-        for row, (gid,path) in zip(result.get("results",[]),paths):
-            if path:
-                caption=f"#{row['rank']} · Gallery {gid}" + (f" · {row['score']:.4f}" if row.get("score") is not None else "")
-                gallery.append((path,caption))
-        table=[[x["rank"],x["gallery_id"],"" if x.get("score") is None else f"{x['score']:.6f}"] for x in result.get("results",[])]
-        result["_query_path"]=qpath
-        return result,note,qpath,gallery,table,"最終排序",*render_page("最終排序",result,args[1])
+            return None, note, "", None, [], [], "影像輸入", *render_page("影像輸入",None,args[1])
+        return result,note,*ranking_view("最終排序",result,args[1]),"最終排序",*render_page("最終排序",result,args[1])
     run.click(execute,[image,dataset,query,topk,alpha,temperature,descriptors,window_mode,window_topk,stride],
-              [result_state,run_note,query_preview,result_gallery,results_table,selected_page,title,desc,details,input_page,output_page,evaluation_panel])
+              [result_state,run_note,ranking_heading,query_preview,result_gallery,results_table,selected_page,title,desc,
+               details,input_page,output_page,evaluation_panel,window_button_group,window_panel])
+    show_window_images.click(open_window_page, [selected_page,result_state,dataset],
+                             [window_panel,window_step,window_summary,window_before,window_after,window_table])
+    window_step.change(window_step_content, [result_state,dataset,window_step],
+                       [window_summary,window_before,window_after,window_table])
     evaluate_button.click(start_full_evaluation,[evaluation_datasets,topk,alpha,temperature,descriptors],[evaluation_job,evaluation_progress,evaluation_timer])
     evaluation_timer.tick(poll_full_evaluation,evaluation_job,[evaluation_progress,evaluation_results,evaluation_timer])
     refresh.click(lambda ds: f"就緒狀態：{'已就緒' if status(ds).get('ready') else '待設定'}。",dataset,status_box)

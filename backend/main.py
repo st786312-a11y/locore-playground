@@ -463,7 +463,7 @@ def infer_query(config: dict[str, Any], request: "RunRequest", files: list[tuple
     initial_ids = nn_ids[:(request.topk or int(config.get("topk", 100)))]
     initial_sims = nn_sims[:len(initial_ids)]
     started = time.perf_counter()
-    window_trace: list[dict[str, int]] = []
+    window_trace: list[dict[str, Any]] = []
     with torch.inference_mode():
         if not use_sliding:
             output = model(**batch, with_softmax=False)
@@ -492,6 +492,7 @@ def infer_query(config: dict[str, Any], request: "RunRequest", files: list[tuple
             else:
                 windows = end_range + start_range[1:]
             current_order = list(range(sliding_topk))
+            candidate_gallery_ids = nn_ids.tolist()
             for start in windows:
                 end = start + window_size
                 selection = current_order[start:end]
@@ -508,7 +509,14 @@ def infer_query(config: dict[str, Any], request: "RunRequest", files: list[tuple
                 score_by_candidate[torch.as_tensor(selection, dtype=torch.long)] = fused_window
                 _, sort_order = torch.sort(fused_window, descending=True)
                 current_order[start:end] = [selection[index] for index in sort_order.tolist()]
-                window_trace.append({"start": start, "end": end, "changed_positions": int((torch.tensor(selection) != torch.tensor(current_order[start:end])).sum().item())})
+                after = current_order[start:end]
+                window_trace.append({
+                    "start": start,
+                    "end": end,
+                    "changed_positions": sum(before_id != after_id for before_id, after_id in zip(selection, after)),
+                    "before_gallery_ids": [int(candidate_gallery_ids[index]) for index in selection],
+                    "after_gallery_ids": [int(candidate_gallery_ids[index]) for index in after],
+                })
             ranked_ids = nn_ids[current_order]
             scores = score_by_candidate[torch.as_tensor(current_order, dtype=torch.long)]
 
@@ -725,8 +733,8 @@ def execute_locore(request: RunRequest, uploaded_image: bytes | None = None) -> 
         effective_stride = request.sliding_stride or int(config.get("sliding_stride", 50))
         if effective_topk >= effective_sliding_topk:
             raise HTTPException(status_code=422, detail="Sliding Window Top-K 必須大於 Top-K。")
-        if effective_stride >= effective_sliding_topk:
-            raise HTTPException(status_code=422, detail="Sliding Window stride 必須小於 Sliding Window Top-K。")
+        if effective_stride >= effective_topk:
+            raise HTTPException(status_code=422, detail="Sliding Window Stride 必須小於 Top-K，讓窗口能彼此重疊。")
     try:
         checks = required_files(config)
     except (KeyError, ValueError) as exc:

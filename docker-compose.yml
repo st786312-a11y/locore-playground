@@ -54,7 +54,7 @@ services:
       LOCORE_IMAGE_ROOT: /images
     volumes:
       - type: bind
-        source: ../LongContextReranker/data/datasets
+        source: ${LOCORE_OFFICIAL_REPO_ROOT:-../LongContextReranker}/data/datasets
         target: /images
         read_only: true
         bind:

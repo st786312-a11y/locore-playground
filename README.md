@@ -69,10 +69,10 @@ Revisited Oxford/Paris 的人臉模糊原圖已掛載，介面可顯示 Query �
 
 - **儀表板**：模型/裝置/資料集就緒狀態及最近一次查詢。
 - **影像輸入**：可用 Dataset Query index，或上傳圖片作為 Query。上傳圖使用 Git 原版 DINOv2 + AMES detector 特徵抽取流程，依全域 Gallery 特徵檢索候選並交由 LOCORE 重排。另可設定 Top-K、Alpha、Temperature、局部描述子及視窗參數。
-- **初始檢索**：顯示 LOCORE 前的全域相似度及 Gallery ID。
+- **初始檢索**：依 LOCORE 前的全域相似度順序顯示候選圖片、分數及 Gallery ID；切換至最終排序時會改用重排後順序。
 - **特徵分析**：顯示本次實際特徵維度、描述子數與有效描述子數，並以實際局部特徵值呈現 48 × 32 幅度圖（非模型注意力圖）。
 - **序列分析**：說明輸入 Longformer 的 global/local 特徵組成。
-- **滑動視窗**：滑動模式啟用時列出窗口範圍與窗口內排序變更；未啟用會清楚提示。
+- **滑動視窗**：滑動模式啟用時列出窗口範圍與窗口內排序變更。按「顯示圖片排名變化」後，才載入縮圖並開啟步驟滑桿，逐窗口對照處理前後的候選圖片、當下名次與升降方向；不會重新執行模型。未啟用時會清楚提示。
 - **最終排序**：對照初始與最終名次，正向名次變化表示上升。
 - **評估**：以官方 ground truth 計算所選 Query 的 Precision@K、Recall@K、AP@K 和推論時間，並可匯出 CSV；另提供全資料集 Easy/Medium/Hard mAP 與 Recall@K。完整評測使用一般 Top-K reranking，不執行成本較高的 sliding-window 模式，並對全 Gallery 次序計算 AP。
 
@@ -93,10 +93,12 @@ Revisited Oxford/Paris 的人臉模糊原圖已掛載，介面可顯示 Query �
 
 大型模型和資料不直接寫入 Git 歷史，而是以低於 GitHub Release 單檔限制的 tar 附件發布；這樣可保留可瀏覽的程式碼倉庫，也避免 Git LFS 額度。資產包包含 LOCORE/AMES 權重、Longformer 權重和設定、預先計算特徵、資料索引、Revisited Oxford/Paris 圖片，以及 DINOv2 Hub 程式與權重快取。GitHub Release 單檔必須低於 2 GiB，整個 Release 沒有總容量限制。[GitHub Release limits](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases)
 
-在私人倉庫的 Releases 下載全部 `locore-assets-*.tar` 和 `SHA256SUMS.txt`，放進 `release-assets/`，再從專案根目錄執行：
+程式版本 `v1.0.1` 沿用 [`assets-v1.0.0`](https://github.com/st786312-a11y/locore-playground/releases/tag/assets-v1.0.0) 的模型與資料包，不重複上傳約 9 GB 的附件。在私人倉庫的該 Release 下載全部 `locore-assets-*.tar` 和 `SHA256SUMS.txt`，放進 `release-assets/`，再從專案根目錄執行：
 
 ```powershell
 .\scripts\restore_assets.ps1
 ```
+
+若本機已透過 Git 登入 GitHub，也可用 `python scripts/download_release_assets.py` 下載最近一個含資產包的 Release；此腳本需要 Python 的 `requests` 套件。
 
 腳本會先驗證 SHA-256，再把檔案解壓至 `LongContextReranker/` 和 `torch-cache/`。不包含可重新產生的 `feature-cache/`、`results/` 或重複的來源下載壓縮檔。
