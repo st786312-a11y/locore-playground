@@ -11,6 +11,9 @@ import requests
 
 API_URL = os.getenv("LOCORE_API_URL", "http://backend:8000")
 DATASETS = ["roxford5k", "rparis6k"]
+CUSTOM_DATASET_ROOT = Path(os.getenv("LOCORE_DATASET_ROOT", "/datasets")).resolve()
+OFFICIAL_QUERY_HELP = "上傳 Query 圖片，或使用官方資料集的 Query Index。"
+FOLDER_QUERY_HELP = "請上傳 Query 圖片。首次使用這個資料夾時，系統會先建立影像特徵快取。"
 IMAGE_ROOT = Path(os.getenv("LOCORE_IMAGE_ROOT", "/images"))
 FEATURE_ROOT = Path(os.getenv("LOCORE_FEATURE_ROOT", "/data/ames_reproduce_files/ames/my_data"))
 PAGES = ["儀表板", "影像輸入", "初始檢索", "特徵分析", "序列分析", "滑動視窗", "最終排序", "評估"]
@@ -25,7 +28,28 @@ def status(dataset: str = "roxford5k") -> dict[str, Any]:
         return {"ready": False, "device": "cpu", "dataset": dataset, "error": str(exc), "files": []}
 
 
-def get_images(dataset: str, query_index: int, gallery_ids: list[int]):
+def dataset_choices():
+    choices = [(name, name) for name in DATASETS]
+    try:
+        response = requests.get(f"{API_URL}/api/datasets", timeout=15)
+        response.raise_for_status()
+        choices.extend((item["name"], item["id"]) for item in response.json()["folders"])
+    except requests.RequestException as exc:
+        print(f"無法更新資料集資料夾清單：{exc}", flush=True)
+    return choices
+
+
+def get_images(dataset: str, query_index: int, gallery_ids: list[int], result=None):
+    if dataset.startswith("folder:"):
+        paths = (result or {}).get("gallery_paths", {})
+        gallery = []
+        for gid in gallery_ids:
+            relative_path = paths.get(str(gid))
+            if relative_path:
+                image_path = (CUSTOM_DATASET_ROOT / relative_path).resolve()
+                if image_path.is_relative_to(CUSTOM_DATASET_ROOT) and image_path.is_file():
+                    gallery.append((gid, str(image_path)))
+        return None, gallery
     stem = dataset.removesuffix("+1m")
     gt_path = FEATURE_ROOT / stem / f"gnd_{stem}.pkl"
     if not gt_path.is_file():
@@ -46,9 +70,13 @@ def get_images(dataset: str, query_index: int, gallery_ids: list[int]):
 
 
 def run_model(image, dataset, query_index, topk, alpha, temperature, descriptors, window_mode, window_topk, stride):
+    if dataset.startswith("folder:") and not image:
+        return None, "請上傳 Query 圖片，再執行自訂資料集比對。"
     payload = {"dataset": dataset, "query_index": int(query_index or 0), "topk": int(topk), "alpha": alpha,
                "temperature": temperature, "num_descriptors": int(descriptors)}
     if window_mode and window_mode != "不使用":
+        if not int(stride) < int(topk) < int(window_topk):
+            return None, "滑動視窗需要 Stride < Top-K < Sliding Window Top-K，請調整後再執行。"
         payload.update({"sliding_reranking_type": window_mode,
                         "sliding_topk": int(window_topk), "sliding_stride": int(stride)})
     try:
@@ -215,7 +243,7 @@ def window_step_content(result: dict | None, dataset: str, step: int):
     start = window["start"]
     before_ranks = {gid: start + rank for rank, gid in enumerate(before, 1)}
     after_ranks = {gid: start + rank for rank, gid in enumerate(after, 1)}
-    _, paths = get_images(dataset, int(result.get("query_index", 0)), list(dict.fromkeys(before + after)))
+    _, paths = get_images(dataset, int(result.get("query_index", 0)), list(dict.fromkeys(before + after)), result)
     image_paths = dict(paths)
 
     def movement(gid):
@@ -240,7 +268,7 @@ def ranking_view(page: str, result: dict | None, dataset: str):
     initial = page == "初始檢索"
     rows = result.get("initial_results" if initial else "results", [])
     ids = [int(row["gallery_id"]) for row in rows]
-    query_path, paths = get_images(dataset, int(result.get("query_index", 0)), ids)
+    query_path, paths = get_images(dataset, int(result.get("query_index", 0)), ids, result)
     image_paths = dict(paths)
     gallery = []
     for row in rows:
@@ -295,7 +323,7 @@ with gr.Blocks(title="LOCORE · Visualization Playground", theme=gr.themes.Soft(
             with gr.Group(elem_classes="shell side-shell"):
                 gr.HTML("<div class='eyebrow'>功能導覽 / NAVIGATION</div>")
                 navs = [gr.Button(f"{icon}　{name}", elem_classes="navbtn") for icon, name in zip(["⌂","＋","◉","▦","▤","▥","⇄","▧"], PAGES)]
-                gr.Markdown("**模型**　LOCORE Base  \n**資料集**　ROxford5k / RParis6k  \n**執行裝置**　CPU", elem_classes="section-hint")
+                gr.Markdown("**模型**　LOCORE Base  \n**資料集**　官方資料集 / 自訂資料夾  \n**執行裝置**　CPU", elem_classes="section-hint")
                 refresh = gr.Button("↻ 重新檢查模型狀態")
                 status_box = gr.Markdown()
         with gr.Column(scale=3, min_width=500):
@@ -307,7 +335,7 @@ with gr.Blocks(title="LOCORE · Visualization Playground", theme=gr.themes.Soft(
                 with gr.Row():
                     image = gr.Image(label="上傳 Query 圖片（上傳後會實際推論）", type="filepath", height=175, sources=["upload"])
                     with gr.Column():
-                        dataset = gr.Dropdown(DATASETS, value="roxford5k", label="資料集")
+                        dataset = gr.Dropdown(DATASETS, value="roxford5k", label="資料集或資料夾")
                         query = gr.Number(value=0, precision=0, minimum=0, label="Dataset Query Index")
                 with gr.Row():
                     topk = gr.Slider(10,100,value=100,step=10,label="Top-K")
@@ -319,9 +347,9 @@ with gr.Blocks(title="LOCORE · Visualization Playground", theme=gr.themes.Soft(
                         window_mode = gr.Dropdown(["不使用","end-to-start","start-to-end","start-to-end-to-start","end-to-start-to-end"],value="end-to-start",label="Sliding Window 順序")
                     with gr.Row():
                         window_topk = gr.Slider(100,1000,value=400,step=50,label="Sliding Window Top-K")
-                        stride = gr.Slider(5,100,value=50,step=5,label="Stride")
+                        stride = gr.Slider(5,95,value=50,step=5,label="Stride")
                 run = gr.Button("執行 LOCORE 推論　→", variant="primary")
-                run_note = gr.Markdown("上傳圖片會作為本次 Query；不上傳則使用 Dataset Query Index 對應的官方預先計算特徵。")
+                run_note = gr.Markdown(OFFICIAL_QUERY_HELP)
             with gr.Group(elem_classes="shell", visible=False) as output_page:
                 ranking_heading = gr.Markdown()
                 query_preview = gr.Image(label="本次實際使用的 Query 圖片", height=190, interactive=False)
@@ -380,18 +408,29 @@ with gr.Blocks(title="LOCORE · Visualization Playground", theme=gr.themes.Soft(
             ranking_view, [selected_page,result_state,dataset],
             [ranking_heading,query_preview,result_gallery,results_table])
     def dataset_changed(ds):
-        return (None, "儀表板", "# 儀表板", "系統、模型與最近一次執行概況。",
-                page_content("儀表板", None, ds), gr.update(visible=False), gr.update(visible=False),
-                gr.update(visible=False), gr.update(visible=False), gr.update(visible=False), "", None, [], [],
-                "資料集已切換，請重新執行以取得對應結果。")
-    dataset.change(dataset_changed, dataset,
-                   [result_state, selected_page, title, desc, details, input_page, output_page,
-                    evaluation_panel, window_button_group, window_panel, ranking_heading, query_preview, result_gallery,
-                    results_table, run_note])
+        custom = ds.startswith("folder:")
+        return (None, "影像輸入", *render_page("影像輸入", None, ds), "", None, [], [],
+                FOLDER_QUERY_HELP if custom else OFFICIAL_QUERY_HELP,
+                gr.update(visible=not custom, value=0))
+
+    dataset.input(dataset_changed, dataset,
+                  [result_state, selected_page, title, desc, details, input_page, output_page,
+                   evaluation_panel, window_button_group, window_panel, ranking_heading, query_preview, result_gallery,
+                   results_table, run_note, query])
+
+    def update_stride(topk_value, mode, current_stride):
+        maximum = int(topk_value) - 5 if mode and mode != "不使用" else 100
+        return gr.update(maximum=maximum, value=min(int(current_stride), maximum))
+
+    gr.on([topk.change, window_mode.change], update_stride, [topk, window_mode, stride], stride,
+          queue=False, show_progress="hidden")
+
     def execute(*args):
         result, note = run_model(*args)
         if not result:
+            gr.Warning(note)
             return None, note, "", None, [], [], "影像輸入", *render_page("影像輸入",None,args[1])
+        gr.Info("LOCORE 推論完成。")
         return result,note,*ranking_view("最終排序",result,args[1]),"最終排序",*render_page("最終排序",result,args[1])
     run.click(execute,[image,dataset,query,topk,alpha,temperature,descriptors,window_mode,window_topk,stride],
               [result_state,run_note,ranking_heading,query_preview,result_gallery,results_table,selected_page,title,desc,
@@ -402,11 +441,18 @@ with gr.Blocks(title="LOCORE · Visualization Playground", theme=gr.themes.Soft(
                        [window_summary,window_before,window_after,window_table])
     evaluate_button.click(start_full_evaluation,[evaluation_datasets,topk,alpha,temperature,descriptors],[evaluation_job,evaluation_progress,evaluation_timer])
     evaluation_timer.tick(poll_full_evaluation,evaluation_job,[evaluation_progress,evaluation_results,evaluation_timer])
-    refresh.click(lambda ds: f"就緒狀態：{'已就緒' if status(ds).get('ready') else '待設定'}。",dataset,status_box)
+    def refresh_datasets(ds):
+        choices = dataset_choices()
+        available = {value for _, value in choices}
+        selected = ds if ds in available else "roxford5k"
+        ready = status(selected).get("ready")
+        return gr.update(choices=choices, value=selected), f"就緒狀態：{'已就緒' if ready else '待設定'}。"
+
+    refresh.click(refresh_datasets, dataset, [dataset, status_box])
     download.click(export_csv,result_state,download)
-    demo.load(lambda ds: f"就緒狀態：{'已就緒' if status(ds).get('ready') else '待設定'}。",dataset,status_box)
+    demo.load(refresh_datasets, dataset, [dataset, status_box])
     demo.load(restore_latest_evaluation,outputs=[evaluation_job,evaluation_progress,evaluation_results,evaluation_timer])
 
 if __name__ == "__main__":
     demo.queue(default_concurrency_limit=1,max_size=8)
-    demo.launch(server_name="0.0.0.0",server_port=7860,allowed_paths=[str(IMAGE_ROOT)])
+    demo.launch(server_name="0.0.0.0",server_port=7860,allowed_paths=[str(IMAGE_ROOT), str(CUSTOM_DATASET_ROOT)])

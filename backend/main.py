@@ -7,6 +7,7 @@ import uuid
 import threading
 import json
 import math
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from functools import lru_cache
@@ -17,11 +18,16 @@ import yaml
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 
 APP_DIR = Path(__file__).resolve().parent
+CUSTOM_DATASET_ROOT = Path(os.getenv("LOCORE_DATASET_ROOT", "/datasets")).resolve()
+CUSTOM_DATASET_PREFIX = "folder:"
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
+OFFICIAL_DATASETS = {"roxford5k", "rparis6k"}
 CONFIG_PATH = Path(os.getenv("LOCORE_CONFIG", "/app/config.yaml"))
-app = FastAPI(title="LOCORE Playground API", version="0.1.0")
+app = FastAPI(title="LOCORE Playground API", version="1.0.2")
 _evaluation_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="locore-eval")
 _evaluation_jobs: dict[str, dict[str, Any]] = {}
 _evaluation_lock = threading.Lock()
@@ -57,23 +63,52 @@ def resolve_path(value: str) -> Path:
     return path.resolve()
 
 
+def folder_images(folder: Path) -> list[Path]:
+    return sorted(
+        path for path in folder.rglob("*")
+        if path.suffix.lower() in IMAGE_SUFFIXES and path.is_file()
+        and path.resolve().is_relative_to(folder)
+    )
+
+
+def custom_gallery(dataset: str) -> list[Path]:
+    name = dataset.removeprefix(CUSTOM_DATASET_PREFIX)
+    folder = CUSTOM_DATASET_ROOT / name
+    if not name or folder.parent != CUSTOM_DATASET_ROOT or folder.resolve() != folder:
+        raise HTTPException(status_code=422, detail="請選擇資料集清單中的資料夾。")
+    if not folder.is_dir():
+        raise HTTPException(status_code=404, detail="找不到所選的資料集資料夾。")
+    images = folder_images(folder)
+    if not images:
+        raise HTTPException(status_code=422, detail="所選的資料集資料夾沒有可用的圖片。")
+    return images
+
+
+def required_model_files(config: dict[str, Any]) -> list[tuple[str, Path]]:
+    return [
+        ("官方評估入口", resolve_path(config["official_repo"]) / "eval_revisitop.py"),
+        ("LOCORE checkpoint", resolve_path(config["checkpoint_path"]) / "model.safetensors"),
+        ("Longformer config", resolve_path(config["longformer_config"]) / "config.json"),
+    ]
+
+
+def required_folder_files(config: dict[str, Any]) -> list[tuple[str, Path]]:
+    return required_model_files(config) + [
+        ("DINOv2 detector", resolve_path(config.get("dinov2_detector_path", "/models/dinov2_detector.pt"))),
+    ]
+
+
 def required_files(config: dict[str, Any]) -> list[tuple[str, Path]]:
     required = ("official_repo", "data_root", "checkpoint_path", "longformer_config", "dataset")
     absent = [key for key in required if not config.get(key)]
     if absent:
         raise ValueError(f"設定缺少欄位：{', '.join(absent)}")
 
-    repo = resolve_path(config["official_repo"])
     data_root = resolve_path(config.get("feature_root", config["data_root"]))
     index_root = resolve_path(config.get("index_root", config["data_root"]))
     dataset = config["dataset"]
     stem = dataset.removesuffix("+1m")
-    checkpoint = resolve_path(config["checkpoint_path"])
-    longformer = resolve_path(config["longformer_config"])
-    return [
-        ("官方評估入口", repo / "eval_revisitop.py"),
-        ("LOCORE checkpoint", checkpoint / "model.safetensors"),
-        ("Longformer config", longformer / "config.json"),
+    return required_model_files(config) + [
         ("查詢局部特徵", data_root / stem / "dinov2_query_local.hdf5"),
         ("資料庫局部特徵", data_root / dataset / "dinov2_gallery_local.hdf5"),
         ("查詢全域特徵", data_root / stem / "dinov2_query_global.pt"),
@@ -254,12 +289,23 @@ def extract_uploaded_query(image_bytes: bytes, descriptor_count: int, device_nam
     return global_feature, local_features[0].cpu(), local_scales.cpu(), local_mask.cpu(), top_weights[0].cpu(), locations.cpu(), cls[0].cpu()
 
 
-def ensure_upload_gallery_features(config: dict[str, Any], dataset: str) -> tuple[Path, Path]:
+def ensure_upload_gallery_features(
+    config: dict[str, Any], dataset: str, custom_images: list[Path] | None = None,
+) -> tuple[Path, Path]:
     """Create one isolated feature cache with the exact extractor used for uploads."""
     import h5py
     import numpy as np
 
-    root = resolve_path(config.get("upload_feature_root", "/feature-cache")) / dataset
+    cache_root = resolve_path(config.get("upload_feature_root", "/feature-cache"))
+    if custom_images is None:
+        root = cache_root / dataset
+    else:
+        image_versions = []
+        for image_path in custom_images:
+            stat = image_path.stat()
+            image_versions.append((str(image_path.relative_to(CUSTOM_DATASET_ROOT)), stat.st_size, stat.st_mtime_ns))
+        cache_version = json.dumps([config.get("dinov2_imsize", 770), image_versions])
+        root = cache_root / "folders" / hashlib.sha256(cache_version.encode("utf-8")).hexdigest()
     root.mkdir(parents=True, exist_ok=True)
     local_path = root / "dinov2_gallery_local.hdf5"
     global_path = root / "dinov2_gallery_global.pt"
@@ -268,22 +314,27 @@ def ensure_upload_gallery_features(config: dict[str, Any], dataset: str) -> tupl
     with _upload_feature_build_lock:
         if local_path.is_file() and global_path.is_file():
             return local_path, global_path
-        image_root = resolve_path(config.get("image_root", "/images")) / dataset / "jpg"
-        gallery_names, _ = dataset_image_names(
-            dataset, str(resolve_path(config.get("feature_root", config["data_root"])))
-        )
+        if custom_images is None:
+            image_root = resolve_path(config.get("image_root", "/images")) / dataset / "jpg"
+            gallery_names, _ = dataset_image_names(
+                dataset, str(resolve_path(config.get("feature_root", config["data_root"])))
+            )
+            gallery_images = [image_root / f"{Path(name).name}.jpg" for name in gallery_names]
+        else:
+            gallery_images = custom_images
+        gallery_size = len(gallery_images)
         local_temp = root / "dinov2_gallery_local.building.hdf5"
         global_temp = root / "dinov2_gallery_global.building"
-        expected_global_bytes = len(gallery_names) * 768 * np.dtype(np.float32).itemsize
+        expected_global_bytes = gallery_size * 768 * np.dtype(np.float32).itemsize
         completed_rows = 0
         can_resume = local_temp.is_file() and global_temp.is_file() and global_temp.stat().st_size == expected_global_bytes
         if can_resume:
             try:
                 with h5py.File(local_temp, "r") as partial_file:
                     partial_rows = partial_file["features"]
-                    can_resume = partial_rows.shape == (len(gallery_names), 100, 773)
+                    can_resume = partial_rows.shape == (gallery_size, 100, 773)
                     if can_resume:
-                        completed_rows = min(int(partial_rows.id.get_num_chunks()), len(gallery_names))
+                        completed_rows = min(int(partial_rows.id.get_num_chunks()), gallery_size)
             except (OSError, KeyError, AttributeError):
                 can_resume = False
         if not can_resume:
@@ -291,23 +342,22 @@ def ensure_upload_gallery_features(config: dict[str, Any], dataset: str) -> tupl
             global_temp.unlink(missing_ok=True)
             with h5py.File(local_temp, "w") as local_file:
                 local_file.create_dataset(
-                    "features", shape=(len(gallery_names), 100, 773), dtype=np.float32,
+                    "features", shape=(gallery_size, 100, 773), dtype=np.float32,
                     chunks=(1, 100, 773), compression="lzf",
                 )
-            global_features = np.memmap(global_temp, dtype=np.float32, mode="w+", shape=(len(gallery_names), 768))
+            global_features = np.memmap(global_temp, dtype=np.float32, mode="w+", shape=(gallery_size, 768))
             start_index = 0
         else:
             # Recompute the last written row in case the process stopped between
             # saving its local descriptors and its global vector.
             start_index = max(0, completed_rows - 1)
-            print(f"[upload-gallery-cache] resuming {dataset}: {start_index}/{len(gallery_names)}", flush=True)
-            global_features = np.memmap(global_temp, dtype=np.float32, mode="r+", shape=(len(gallery_names), 768))
+            print(f"[upload-gallery-cache] resuming {dataset}: {start_index}/{gallery_size}", flush=True)
+            global_features = np.memmap(global_temp, dtype=np.float32, mode="r+", shape=(gallery_size, 768))
         try:
             with h5py.File(local_temp, "r+") as local_file:
                 rows = local_file["features"]
-                for index in range(start_index, len(gallery_names)):
-                    name = gallery_names[index]
-                    image_path = image_root / f"{Path(name).name}.jpg"
+                for index in range(start_index, gallery_size):
+                    image_path = gallery_images[index]
                     if not image_path.is_file():
                         raise FileNotFoundError(f"找不到 Gallery 原圖：{image_path}")
                     global_feature, local_features, scales, mask, weights, locations, _ = extract_uploaded_query(
@@ -320,23 +370,26 @@ def ensure_upload_gallery_features(config: dict[str, Any], dataset: str) -> tupl
                         local_features.numpy(),
                     ], axis=1)
                     global_features[index] = global_feature.numpy()
-                    if (index + 1) % 50 == 0 or index + 1 == len(gallery_names):
+                    if (index + 1) % 50 == 0 or index + 1 == gallery_size:
                         global_features.flush()
                         local_file.flush()
-                        print(f"[upload-gallery-cache] {dataset}: {index + 1}/{len(gallery_names)}", flush=True)
+                        print(f"[upload-gallery-cache] {dataset}: {index + 1}/{gallery_size}", flush=True)
             global_features.flush()
-            del global_features
-            local_temp.replace(local_path)
+            global_features = None
             global_temp.replace(global_path)
+            local_temp.replace(local_path)
         except Exception:
-            del global_features
+            global_features = None
             local_temp.unlink(missing_ok=True)
             global_temp.unlink(missing_ok=True)
             raise
     return local_path, global_path
 
 
-def infer_query(config: dict[str, Any], request: "RunRequest", files: list[tuple[str, Path]], uploaded_image: bytes | None = None) -> dict[str, Any]:
+def infer_query(
+    config: dict[str, Any], request: "RunRequest", files: list[tuple[str, Path]],
+    uploaded_image: bytes | None = None, custom_images: list[Path] | None = None,
+) -> dict[str, Any]:
     import torch
 
     official_repo_path(config)
@@ -346,12 +399,18 @@ def infer_query(config: dict[str, Any], request: "RunRequest", files: list[tuple
     sliding_topk = request.sliding_topk or int(config.get("sliding_topk", 400))
     use_sliding = request.sliding_reranking_type is not None
     feature_topk = sliding_topk if use_sliding else (request.topk or int(config.get("topk", 100)))
-    data_module = load_eval_dataset(
-        config["dataset"], feature_topk, descriptor_count,
-        str(resolve_path(config.get("feature_root", config["data_root"]))),
-        str(resolve_path(config.get("index_root", config["data_root"]))),
-    )
-    dataset = data_module["eval_dataset"]
+    if custom_images is None:
+        data_module = load_eval_dataset(
+            config["dataset"], feature_topk, descriptor_count,
+            str(resolve_path(config.get("feature_root", config["data_root"]))),
+            str(resolve_path(config.get("index_root", config["data_root"]))),
+        )
+        dataset = data_module["eval_dataset"]
+        collator = data_module["data_collator"]
+    else:
+        from common_utils.eval_data_utils_hdf5 import EvalExtractiveCollatorCache
+
+        collator = EvalExtractiveCollatorCache()
     if uploaded_image is None and request.query_index >= len(dataset):
         raise HTTPException(status_code=422, detail=f"Query index 超出範圍；此資料集共有 {len(dataset)} 筆查詢，索引從 0 到 {len(dataset) - 1}。")
 
@@ -363,9 +422,8 @@ def infer_query(config: dict[str, Any], request: "RunRequest", files: list[tuple
     )
     import h5py
     import numpy as np
-    query_local_path = Path(dict(files)["查詢局部特徵"])
-    gallery_local_path = Path(dict(files)["資料庫局部特徵"])
     if uploaded_image is None:
+        query_local_path = dict(files)["查詢局部特徵"]
         sample = dataset[request.query_index]
         query_global = torch.from_numpy(np.asarray(dataset.query_global_feats[request.query_index]).copy())
         with h5py.File(query_local_path, "r") as feature_file:
@@ -374,14 +432,17 @@ def infer_query(config: dict[str, Any], request: "RunRequest", files: list[tuple
         nn_ids = dataset.nn_inds[request.query_index, :feature_topk].detach().cpu().long()
         nn_sims = dataset.nn_sims[request.query_index, :feature_topk].detach().cpu().float()
     else:
-        gallery_local_path, upload_gallery_global_path = ensure_upload_gallery_features(config, config["dataset"])
+        gallery_local_path, upload_gallery_global_path = ensure_upload_gallery_features(
+            config, config["dataset"], custom_images,
+        )
+        gallery_size = len(custom_images) if custom_images is not None else len(dataset.db_global_feats)
         query_global, query_local, query_scales, query_mask, query_weights, query_locations, _query_cls = extract_uploaded_query(
             uploaded_image, descriptor_count, str(config.get("device", "cpu")),
             int(config.get("dinov2_imsize", 770)),
         )
         upload_gallery_global = np.memmap(
             upload_gallery_global_path, dtype=np.float32, mode="r",
-            shape=(len(dataset.db_global_feats), 768),
+            shape=(gallery_size, 768),
         )
         all_gallery_global = torch.from_numpy(np.asarray(upload_gallery_global).copy())
         all_similarities = torch.mv(all_gallery_global, query_global)
@@ -418,13 +479,17 @@ def infer_query(config: dict[str, Any], request: "RunRequest", files: list[tuple
                 sample["gallery_local_features"].append(torch.from_numpy(gallery_rows[:, 5:].copy()))
                 sample["gallery_local_scales"].append(torch.from_numpy(gallery_rows[:, 2].astype(np.int64)))
                 sample["gallery_local_mask"].append(torch.from_numpy(gallery_rows[:, 3].astype(np.int64)))
-                sample["gallery_global_features"].append(torch.from_numpy(np.asarray(dataset.db_global_feats[int(gallery_id)]).copy()))
+                if custom_images is None:
+                    global_vector = torch.from_numpy(np.asarray(dataset.db_global_feats[int(gallery_id)]).copy())
+                else:
+                    global_vector = all_gallery_global[gallery_id]
+                sample["gallery_global_features"].append(global_vector)
     if len(nn_ids) < feature_topk:
         feature_topk = len(nn_ids)
     if uploaded_image is not None:
         nn_sims = nn_sims[:feature_topk].detach().cpu().float()
         nn_ids = nn_ids[:feature_topk].detach().cpu().long()
-    batch = data_module["data_collator"]([sample])
+    batch = collator([sample])
 
     valid_descriptors = int((query_feature_rows[:, 3] == 0).sum())
     local_values = np.abs(query_feature_rows[:, 5:]).reshape(descriptor_count, 32, -1).mean(axis=2)
@@ -476,12 +541,13 @@ def infer_query(config: dict[str, Any], request: "RunRequest", files: list[tuple
         else:
             local_scores = torch.zeros(feature_topk, dtype=torch.float32)
             score_by_candidate = torch.full((feature_topk,), float("nan"), dtype=torch.float32)
-            window_size = request.topk or int(config.get("topk", 100))
+            window_size = min(request.topk or int(config.get("topk", 100)), feature_topk)
             stride = request.sliding_stride or int(config.get("sliding_stride", 50))
-            start_range = list(range(0, sliding_topk - stride, stride))
-            # Keep the final reverse pass at or above zero; a stop of -stride
-            # can produce negative starts when stride does not divide the range.
-            end_range = list(range(sliding_topk - window_size, -1, -stride))
+            sliding_topk = feature_topk
+            last_start = sliding_topk - window_size
+            # Anchor both endpoints, even when the final step is shorter than the stride.
+            start_range = list(range(0, last_start, stride)) + [last_start]
+            end_range = list(range(last_start, 0, -stride)) + [0]
             mode = request.sliding_reranking_type
             if mode == "start-to-end":
                 windows = start_range
@@ -547,6 +613,9 @@ def infer_query(config: dict[str, Any], request: "RunRequest", files: list[tuple
         "dataset": config["dataset"],
         "query_index": request.query_index,
         "query_source": "uploaded" if uploaded_image is not None else "dataset",
+        **({"gallery_paths": {
+            gid: custom_images[gid].relative_to(CUSTOM_DATASET_ROOT).as_posix() for gid in nn_ids.tolist()
+        }} if custom_images is not None else {}),
         "count": min(limit, len(ranked_ids)),
         "results": [
             {"rank": rank, "gallery_id": int(gallery_id), "score": round(float(score), 6) if scores is not None and math.isfinite(float(score)) else None}
@@ -671,21 +740,35 @@ def get_config() -> dict[str, Any]:
     return load_config()
 
 
+@app.get("/api/datasets")
+def list_datasets() -> dict[str, list[dict[str, str]]]:
+    folders = []
+    if CUSTOM_DATASET_ROOT.is_dir():
+        for folder in sorted(CUSTOM_DATASET_ROOT.iterdir()):
+            if folder.is_dir() and not folder.is_symlink() and folder_images(folder):
+                folders.append({"id": f"{CUSTOM_DATASET_PREFIX}{folder.name}", "name": folder.name})
+    return {"folders": folders}
+
+
 @app.get("/api/status")
 def status(dataset: str | None = None) -> dict[str, Any]:
     config = load_config()
     if dataset is not None:
-        if dataset not in {"roxford5k", "rparis6k"}:
-            raise HTTPException(status_code=422, detail="dataset 僅支援 roxford5k 或 rparis6k。")
         config["dataset"] = dataset
+    dataset = config["dataset"]
+    custom = dataset.startswith(CUSTOM_DATASET_PREFIX)
+    image_count = len(custom_gallery(dataset)) if custom else None
+    if not custom and dataset not in OFFICIAL_DATASETS:
+        raise HTTPException(status_code=422, detail="請選擇資料集清單中的項目。")
     try:
-        checks = required_files(config)
+        checks = required_folder_files(config) if custom else required_files(config)
     except (KeyError, ValueError) as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     files = [{"name": name, "path": str(path), "exists": path.is_file()} for name, path in checks]
     missing = [item["name"] for item in files if not item["exists"]]
     return {
         "ready": not missing,
+        "image_count": image_count,
         "dataset": config.get("dataset"),
         "device": config.get("device", "cpu"),
         "files": files,
@@ -707,9 +790,17 @@ def get_query_image(dataset: str, image_id: int):
 def execute_locore(request: RunRequest, uploaded_image: bytes | None = None) -> dict[str, Any]:
     config = load_config()
     if request.dataset:
-        if request.dataset not in {"roxford5k", "rparis6k"}:
-            raise HTTPException(status_code=422, detail="dataset 僅支援 roxford5k 或 rparis6k。")
         config["dataset"] = request.dataset
+    dataset = config["dataset"]
+    custom_images = None
+    if dataset.startswith(CUSTOM_DATASET_PREFIX):
+        if uploaded_image is None:
+            raise HTTPException(status_code=422, detail="自訂資料集需要上傳 Query 圖片。")
+        if (request.num_descriptors or int(config.get("num_descriptors", 48))) > 100:
+            raise HTTPException(status_code=422, detail="自訂資料集最多支援 100 個局部描述子。")
+        custom_images = custom_gallery(dataset)
+    elif dataset not in OFFICIAL_DATASETS:
+        raise HTTPException(status_code=422, detail="請選擇資料集清單中的項目。")
     if request.topk:
         config["topk"] = request.topk
     if request.alpha is not None:
@@ -736,14 +827,14 @@ def execute_locore(request: RunRequest, uploaded_image: bytes | None = None) -> 
         if effective_stride >= effective_topk:
             raise HTTPException(status_code=422, detail="Sliding Window Stride 必須小於 Top-K，讓窗口能彼此重疊。")
     try:
-        checks = required_files(config)
+        checks = required_folder_files(config) if custom_images is not None else required_files(config)
     except (KeyError, ValueError) as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     missing = [name for name, path in checks if not path.is_file()]
     if missing:
         raise HTTPException(status_code=409, detail={"message": "缺少官方模型/資料檔。", "missing": missing})
     try:
-        return infer_query(config, request, checks, uploaded_image=uploaded_image)
+        return infer_query(config, request, checks, uploaded_image=uploaded_image, custom_images=custom_images)
     except HTTPException:
         raise
     except Exception as exc:
@@ -779,7 +870,7 @@ async def run_uploaded_image(
         sliding_reranking_type=sliding_reranking_type or None,
         sliding_topk=sliding_topk, sliding_stride=sliding_stride,
     )
-    return execute_locore(request, uploaded_image=image_bytes)
+    return await run_in_threadpool(execute_locore, request, uploaded_image=image_bytes)
 
 
 

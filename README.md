@@ -38,6 +38,10 @@ docker compose down
 
 API 提供 `/health`、`/api/config`、`/api/status`、`/api/run`、`/api/run-upload` 及背景完整評測 `/api/evaluate`、`/api/evaluate/{job_id}`。前端包含 ROxford/Paris 切換、Dataset Query index、上傳 Query 圖片、Top-K、Alpha、Temperature，以及 Local descriptors、Sliding Window 順序/Top-K/stride 進階參數。切換資料集時會重新檢查該資料集並清除先前結果。
 
+自訂資料集可放在專案的 `datasets/`，每套資料放一個子資料夾，支援巢狀圖片目錄。也可以在 `.env` 設定 `LOCORE_DATASET_ROOT_HOST` 指向另一個資料集根目錄，並重新建立 Docker 容器。新增資料夾後，重新整理頁面即可在「影像輸入」的「資料集或資料夾」選單選取，並上傳 Query 圖片。首次查詢會為所選資料夾建立特徵快取。
+
+啟用 Sliding Window 時，設定需符合 `Stride < Top-K < Sliding Window Top-K`。降低 Top-K 時，前端會在需要時同步下調 Stride。推論完成或失敗會顯示通知。
+
 `/api/run` 使用官方資料集預先計算的 Query/Gallery 特徵與 Top-K 索引。`/api/run-upload` 呼叫 Git 原版 DINOv2 ViT-B/14 Reg 與 AMES `SpatialAttention2d` detector，沿用官方正規化、patch 對齊和全域/局部特徵定義。上傳 Query 和 Gallery 會以 `config.yaml` 的 `dinov2_imsize`（預設 224）使用同一抽取器；首次對某資料集上傳時，系統會建立獨立 Gallery 特徵快取到 `feature-cache/`，後續直接重用。上傳圖沒有官方 Query 標註，因此不顯示 Precision/Recall/AP。結果頁顯示實際上傳圖，候選縮圖依官方 `imlist` 對應。滑動視窗模式會顯示候選最後一次參與視窗時的融合分數，並提醒不同視窗分數不可全域比較。
 
 DINOv2 Hub 原始碼與預訓練權重快取在 `torch-cache/`，AMES detector 使用官方程式碼目錄中的 `checkpoints/dinov2_detector.pt`。初次建置或第一次下載模型需網路連線；CPU 上處理上傳圖片及 reranking 會較慢。
@@ -93,7 +97,7 @@ Revisited Oxford/Paris 的人臉模糊原圖已掛載，介面可顯示 Query �
 
 大型模型和資料不直接寫入 Git 歷史，而是以低於 GitHub Release 單檔限制的 tar 附件發布；這樣可保留可瀏覽的程式碼倉庫，也避免 Git LFS 額度。資產包包含 LOCORE/AMES 權重、Longformer 權重和設定、預先計算特徵、資料索引、Revisited Oxford/Paris 圖片，以及 DINOv2 Hub 程式與權重快取。GitHub Release 單檔必須低於 2 GiB，整個 Release 沒有總容量限制。[GitHub Release limits](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases)
 
-程式版本 `v1.0.1` 沿用 [`assets-v1.0.0`](https://github.com/st786312-a11y/locore-playground/releases/tag/assets-v1.0.0) 的模型與資料包，不重複上傳約 9 GB 的附件。在私人倉庫的該 Release 下載全部 `locore-assets-*.tar` 和 `SHA256SUMS.txt`，放進 `release-assets/`，再從專案根目錄執行：
+程式版本 `v1.0.2` 沿用 [`assets-v1.0.0`](https://github.com/st786312-a11y/locore-playground/releases/tag/assets-v1.0.0) 的模型與資料包，不重複上傳約 9 GB 的附件。在私人倉庫的該 Release 下載全部 `locore-assets-*.tar` 和 `SHA256SUMS.txt`，放進 `release-assets/`，再從專案根目錄執行：
 
 ```powershell
 .\scripts\restore_assets.ps1

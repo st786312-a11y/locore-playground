@@ -36,6 +36,7 @@ services:
       - ./results:/app/results
       - ./torch-cache:/root/.cache/torch
       - ./feature-cache:/feature-cache
+      - "${LOCORE_DATASET_ROOT_HOST:-./datasets}:/datasets:ro"
     ports:
       - "8000:8000"
     healthcheck:
@@ -53,6 +54,7 @@ services:
       LOCORE_FEATURE_ROOT: /data/ames_reproduce_files/ames/my_data
       LOCORE_IMAGE_ROOT: /images
     volumes:
+      - "${LOCORE_DATASET_ROOT_HOST:-./datasets}:/datasets:ro"
       - type: bind
         source: ${LOCORE_OFFICIAL_REPO_ROOT:-../LongContextReranker}/data/datasets
         target: /images
