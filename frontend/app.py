@@ -280,6 +280,7 @@ def ranking_view(page: str, result: dict | None, dataset: str):
                 caption += f" · {row['score']:.4f}"
             gallery.append((path, caption))
     table = [[row["rank"], row["gallery_id"],
+              Path(image_paths[row["gallery_id"]]).name if image_paths.get(row["gallery_id"]) else "—",
               "" if row.get("score") is None else f"{row['score']:.6f}"] for row in rows]
     heading = ("### 初始檢索圖片 · 全域相似度排序" if initial
                else "### 最終排序圖片 · LOCORE 重排後")
@@ -354,7 +355,7 @@ with gr.Blocks(title="LOCORE · Visualization Playground", theme=gr.themes.Soft(
                 ranking_heading = gr.Markdown()
                 query_preview = gr.Image(label="本次實際使用的 Query 圖片", height=190, interactive=False)
                 result_gallery = gr.Gallery(label="候選影像", columns=5, height=390, object_fit="contain", allow_preview=True)
-                results_table = gr.Dataframe(headers=["名次","Gallery ID","分數"], datatype=["number","number","str"], interactive=False)
+                results_table = gr.Dataframe(headers=["名次", "Gallery ID", "檔名", "分數"], datatype=["number", "number", "str", "str"], interactive=False)
                 download = gr.DownloadButton("匯出最終排名 CSV")
             with gr.Group(elem_classes="shell", visible=False) as evaluation_panel:
                 gr.Markdown("## 完整資料集 Benchmark 評測")
