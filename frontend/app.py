@@ -291,12 +291,18 @@ def export_csv(result: dict | None):
     if not result:
         return None
     import csv, tempfile
+    rows = result.get("results", [])
+    ids = [int(row["gallery_id"]) for row in rows]
+    _, paths = get_images(result.get("dataset", "roxford5k"), int(result.get("query_index", 0)), ids, result)
+    image_paths = dict(paths)
     path = Path(tempfile.gettempdir()) / "locore-ranking.csv"
     with path.open("w", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f)
-        writer.writerow(["rank", "gallery_id", "score"])
-        for row in result.get("results", []):
-            writer.writerow([row["rank"], row["gallery_id"], row.get("score")])
+        writer.writerow(["rank", "gallery_id", "filename", "score"])
+        for row in rows:
+            image_path = image_paths.get(int(row["gallery_id"]))
+            filename = Path(image_path).name if image_path else ""
+            writer.writerow([row["rank"], row["gallery_id"], filename, row.get("score")])
     return str(path)
 
 
